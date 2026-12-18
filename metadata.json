@@ -1,0 +1,6 @@
+{
+  "name": "Fortora Avex Trade",
+  "description": "Multi-workspace institutional fintech and trading platform with public registration approval, user trading workspace, and administrative governance console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
