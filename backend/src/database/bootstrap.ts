@@ -34,7 +34,7 @@ export async function ensureRolesAndSettings(): Promise<{ userRoleId: string; ad
       key: 'registration_policy',
       value: {
         allowPublicRegistration: true,
-        requireAdminApproval: true,
+        requireAdminApproval: false,
         defaultAccountStatusOnApproval: 'Active',
       },
     },

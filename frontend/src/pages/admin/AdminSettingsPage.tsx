@@ -5,6 +5,7 @@ import type { SystemSettingsMap } from '../../types';
 
 export function AdminSettingsPage() {
   const [allowPublicRegistration, setAllowPublicRegistration] = useState(true);
+  const [requireAdminApproval, setRequireAdminApproval] = useState(false);
   const [bannerEnabled, setBannerEnabled] = useState(true);
   const [bannerMessage, setBannerMessage] = useState('');
   const [sessionTtlHours, setSessionTtlHours] = useState(24);
@@ -17,6 +18,7 @@ export function AdminSettingsPage() {
       .then((res) => {
         const s = res.settings;
         setAllowPublicRegistration(s.registration_policy?.allowPublicRegistration ?? true);
+        setRequireAdminApproval(s.registration_policy?.requireAdminApproval ?? false);
         setBannerEnabled(s.platform_notice?.bannerEnabled ?? true);
         setBannerMessage(s.platform_notice?.bannerMessage ?? '');
         setSessionTtlHours(s.security_policy?.sessionTtlHours ?? 24);
@@ -33,6 +35,7 @@ export function AdminSettingsPage() {
         method: 'PATCH',
         body: JSON.stringify({
           allowPublicRegistration,
+          requireAdminApproval,
           bannerEnabled,
           bannerMessage,
           sessionTtlHours: Number(sessionTtlHours),
@@ -87,6 +90,21 @@ export function AdminSettingsPage() {
             <span className="block text-sm font-medium text-slate-100">Allow Public Registration</span>
             <span className="block text-xs text-slate-400">
               When disabled, new public signups at /register are paused while existing accounts remain unaffected.
+            </span>
+          </div>
+        </label>
+
+        <label className="flex items-start gap-3 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={requireAdminApproval}
+            onChange={(e) => setRequireAdminApproval(e.target.checked)}
+            className="mt-1 h-4 w-4 rounded border-slate-600 bg-[#070B14] text-blue-600"
+          />
+          <div>
+            <span className="block text-sm font-medium text-slate-100">Require Manual Admin Approval</span>
+            <span className="block text-xs text-slate-400">
+              When unchecked, new users are approved and activated automatically on signup. Turn on to hold new registrations in the Pending queue.
             </span>
           </div>
         </label>

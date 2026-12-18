@@ -91,6 +91,7 @@ const approveSchema = z.object({
 
 const settingsPatchSchema = z.object({
   allowPublicRegistration: z.boolean().optional(),
+  requireAdminApproval: z.boolean().optional(),
   bannerEnabled: z.boolean().optional(),
   bannerMessage: z.string().trim().max(400).optional(),
   sessionTtlHours: z.number().int().min(1).max(168).optional(),
@@ -804,25 +805,34 @@ router.patch('/settings', requireCsrf, async (req: AuthRequest, res, next) => {
     const db = await getDb();
     const now = new Date();
 
-    if (input.allowPublicRegistration !== undefined) {
+    if (input.allowPublicRegistration !== undefined || input.requireAdminApproval !== undefined) {
       const existing = await db
         .select()
         .from(systemSettings)
         .where(eq(systemSettings.key, 'registration_policy'))
         .limit(1);
       const prev = (existing[0]?.value || {}) as Record<string, unknown>;
+      const nextPolicy = {
+        ...prev,
+        ...(input.allowPublicRegistration !== undefined
+          ? { allowPublicRegistration: input.allowPublicRegistration }
+          : {}),
+        ...(input.requireAdminApproval !== undefined
+          ? { requireAdminApproval: input.requireAdminApproval }
+          : {}),
+      };
       await db
         .insert(systemSettings)
         .values({
           key: 'registration_policy',
-          value: { ...prev, allowPublicRegistration: input.allowPublicRegistration },
+          value: nextPolicy,
           updatedBy: req.authUser!.id,
           updatedAt: now,
         })
         .onConflictDoUpdate({
           target: systemSettings.key,
           set: {
-            value: { ...prev, allowPublicRegistration: input.allowPublicRegistration },
+            value: nextPolicy,
             updatedBy: req.authUser!.id,
             updatedAt: now,
           },

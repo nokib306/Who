@@ -4,6 +4,7 @@ import { AlertCircle, CheckCircle2, Eye, EyeOff } from 'lucide-react';
 import { PublicLayout } from '../../layouts/PublicLayout';
 import { apiRequest, ApiError } from '../../services/api';
 import { useAuth } from '../../hooks/useAuth';
+import { signInWithGooglePopup, syncUserProfileToFirestore } from '../../lib/firebase';
 import type { AuthUser } from '../../types';
 
 export function RegisterPage() {
@@ -51,12 +52,50 @@ export function RegisterPage() {
         body: JSON.stringify(payload),
       });
       setAuthUser(res.user);
-      navigate('/pending', { replace: true });
+      if (res.user.registrationStatus === 'Approved' && res.user.accountStatus === 'Active') {
+        navigate('/dashboard', { replace: true });
+      } else {
+        navigate('/pending', { replace: true });
+      }
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
         setError('Unable to complete registration. Please try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogleAuth = async () => {
+    setError('');
+    setSubmitting(true);
+    try {
+      const fb = await signInWithGooglePopup();
+      const res = await apiRequest<{ user: AuthUser }>('/api/auth/firebase-google', {
+        method: 'POST',
+        body: JSON.stringify({ idToken: fb.idToken, portal: 'user' }),
+      });
+      syncUserProfileToFirestore({
+        uid: fb.uid,
+        userCode: res.user.userCode,
+        email: res.user.email,
+        displayName: `${res.user.firstName} ${res.user.lastName}`,
+        registrationStatus: res.user.registrationStatus,
+        accountStatus: res.user.accountStatus,
+      }).catch(() => {});
+      setAuthUser(res.user);
+      navigate('/dashboard', { replace: true });
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.code === 'ACCOUNT_PENDING') {
+          navigate('/pending', { state: err.details, replace: true });
+          return;
+        }
+        setError(err.message);
+      } else {
+        setError('Google registration failed. Please try again.');
       }
     } finally {
       setSubmitting(false);
@@ -229,9 +268,24 @@ export function RegisterPage() {
             disabled={submitting}
             className="w-full rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50"
           >
-            {submitting ? 'Submitting Application...' : 'Submit Registration'}
+            {submitting ? 'Creating Account...' : 'Create Account'}
           </button>
         </form>
+
+        <div className="my-5 flex items-center gap-3">
+          <div className="h-px flex-1 bg-slate-800" />
+          <span className="text-xs text-slate-500">or</span>
+          <div className="h-px flex-1 bg-slate-800" />
+        </div>
+
+        <button
+          type="button"
+          onClick={handleGoogleAuth}
+          disabled={submitting}
+          className="w-full rounded-lg border border-slate-700 bg-[#070B14] px-4 py-2.5 text-sm font-medium text-slate-100 transition-colors hover:bg-slate-800 disabled:opacity-50"
+        >
+          Continue with Google
+        </button>
 
         <p className="mt-5 text-center text-xs text-slate-400">
           Already have an approved account?{' '}

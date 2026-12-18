@@ -4,6 +4,7 @@ import { AlertCircle, Eye, EyeOff, Lock } from 'lucide-react';
 import { PublicLayout } from '../../layouts/PublicLayout';
 import { apiRequest, ApiError } from '../../services/api';
 import { useAuth } from '../../hooks/useAuth';
+import { signInWithGooglePopup, syncUserProfileToFirestore } from '../../lib/firebase';
 import type { AuthUser } from '../../types';
 
 export function LoginPage() {
@@ -44,6 +45,44 @@ export function LoginPage() {
         setError(err.message);
       } else {
         setError('Sign in failed. Please try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setError('');
+    setSubmitting(true);
+    try {
+      const fb = await signInWithGooglePopup();
+      const res = await apiRequest<{ user: AuthUser }>('/api/auth/firebase-google', {
+        method: 'POST',
+        body: JSON.stringify({ idToken: fb.idToken, portal: 'user' }),
+      });
+      syncUserProfileToFirestore({
+        uid: fb.uid,
+        userCode: res.user.userCode,
+        email: res.user.email,
+        displayName: `${res.user.firstName} ${res.user.lastName}`,
+        registrationStatus: res.user.registrationStatus,
+        accountStatus: res.user.accountStatus,
+      }).catch(() => {});
+      setAuthUser(res.user);
+      navigate('/dashboard', { replace: true });
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.code === 'ACCOUNT_PENDING') {
+          navigate('/pending', { state: err.details, replace: true });
+          return;
+        }
+        if (err.code === 'ACCOUNT_REJECTED') {
+          navigate('/rejected', { state: err.details, replace: true });
+          return;
+        }
+        setError(err.message);
+      } else {
+        setError('Google sign in failed. Please try again.');
       }
     } finally {
       setSubmitting(false);
@@ -126,6 +165,21 @@ export function LoginPage() {
             {submitting ? 'Authenticating...' : 'Sign In'}
           </button>
         </form>
+
+        <div className="my-5 flex items-center gap-3">
+          <div className="h-px flex-1 bg-slate-800" />
+          <span className="text-xs text-slate-500">or</span>
+          <div className="h-px flex-1 bg-slate-800" />
+        </div>
+
+        <button
+          type="button"
+          onClick={handleGoogleSignIn}
+          disabled={submitting}
+          className="w-full rounded-lg border border-slate-700 bg-[#070B14] px-4 py-2.5 text-sm font-medium text-slate-100 transition-colors hover:bg-slate-800 disabled:opacity-50"
+        >
+          Continue with Google
+        </button>
 
         <div className="mt-6 flex items-center justify-between border-t border-slate-800 pt-4 text-xs text-slate-400">
           <span>

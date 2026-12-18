@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { apiRequest, setCsrfToken } from '../services/api';
+import { signOutFirebase } from '../lib/firebase';
 import type { AuthUser } from '../types';
 
 interface MeResponse {
@@ -49,6 +50,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Clear client state even if session already expired
     } finally {
+      await signOutFirebase();
       setCsrfToken(null);
       setUser(null);
     }

@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { and, eq, isNull, or } from 'drizzle-orm';
 import { z } from 'zod';
+import firebaseConfig from '../../../../firebase-applet-config.json';
 import { getDb } from '../../database/client.ts';
 import { ensureBootstrapped, ensureRolesAndSettings, hasAnyAdmin } from '../../database/bootstrap.ts';
 import {
@@ -108,10 +110,14 @@ router.post('/register', authRateLimiter, async (req: AuthRequest, res, next) =>
       .from(systemSettings)
       .where(eq(systemSettings.key, 'registration_policy'))
       .limit(1);
-    const policy = (policyRows[0]?.value || {}) as { allowPublicRegistration?: boolean };
+    const policy = (policyRows[0]?.value || {}) as {
+      allowPublicRegistration?: boolean;
+      requireAdminApproval?: boolean;
+    };
     if (policy.allowPublicRegistration === false) {
       throw new AppError(403, 'REGISTRATION_CLOSED', 'Public registrations are currently paused by an administrator.');
     }
+    const autoApprove = policy.requireAdminApproval === false;
 
     const input = registerSchema.parse(req.body);
 
@@ -144,6 +150,7 @@ router.post('/register', authRateLimiter, async (req: AuthRequest, res, next) =>
     const passwordHash = await hashPassword(input.password);
     const userCode = generateUserCode();
     const referralCode = generateReferralCode(input.username);
+    const now = new Date();
 
     const inserted = await db
       .insert(users)
@@ -154,11 +161,12 @@ router.post('/register', authRateLimiter, async (req: AuthRequest, res, next) =>
         username: input.username,
         email: input.email,
         passwordHash,
-        registrationStatus: 'Pending',
-        accountStatus: 'Inactive',
+        registrationStatus: autoApprove ? 'Approved' : 'Pending',
+        accountStatus: autoApprove ? 'Active' : 'Inactive',
         kycStatus: 'Not Submitted',
         referralCode,
         referredByUserId,
+        lastLoginAt: autoApprove ? now : null,
       })
       .returning();
 
@@ -171,19 +179,22 @@ router.post('/register', authRateLimiter, async (req: AuthRequest, res, next) =>
 
     await db.insert(registrationRequests).values({
       userId: newUser.id,
-      status: 'Pending',
+      status: autoApprove ? 'Approved' : 'Pending',
+      reviewedAt: autoApprove ? now : null,
+      notes: autoApprove ? 'Automatically approved by platform registration policy.' : null,
       submittedIp: getClientIp(req),
     });
 
     await recordAuditLog({
       actorUserId: newUser.id,
       targetUserId: newUser.id,
-      action: 'REGISTRATION_SUBMITTED',
+      action: autoApprove ? 'REGISTRATION_AUTO_APPROVED' : 'REGISTRATION_SUBMITTED',
       entityType: 'registration_request',
       entityId: newUser.id,
       metadata: {
         userCode: newUser.userCode,
         username: newUser.username,
+        autoApproved: autoApprove,
       },
       ipAddress: getClientIp(req),
     });
@@ -192,7 +203,10 @@ router.post('/register', authRateLimiter, async (req: AuthRequest, res, next) =>
     setSessionCookie(req, res, rawToken, expiresAt);
 
     res.status(201).json({
-      message: 'Registration submitted. Your account is pending administrator approval.',
+      message: autoApprove
+        ? 'Account created and automatically activated.'
+        : 'Registration submitted. Your account is pending administrator approval.',
+      autoApproved: autoApprove,
       csrfToken,
       user: {
         id: newUser.id,
@@ -203,7 +217,14 @@ router.post('/register', authRateLimiter, async (req: AuthRequest, res, next) =>
         email: newUser.email,
         registrationStatus: newUser.registrationStatus,
         accountStatus: newUser.accountStatus,
+        kycStatus: newUser.kycStatus,
+        country: newUser.country || '',
+        phone: newUser.phone || '',
+        timezone: newUser.timezone || 'UTC',
+        referralCode: newUser.referralCode,
         roles: ['user'],
+        lastLoginAt: newUser.lastLoginAt,
+        createdAt: newUser.createdAt,
       },
     });
   } catch (err) {
@@ -419,6 +440,192 @@ router.post('/change-password', requireAuth, requireCsrf, async (req: AuthReques
     res.json({
       message: 'Password updated. All active sessions have been signed out for security.',
       reauthenticationRequired: true,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const firebaseGoogleSchema = z.object({
+  idToken: z.string().min(20),
+  portal: z.enum(['user', 'admin']).optional().default('user'),
+});
+
+router.post('/firebase-google', authRateLimiter, async (req: AuthRequest, res, next) => {
+  try {
+    await ensureBootstrapped();
+    const { idToken, portal } = firebaseGoogleSchema.parse(req.body);
+
+    const verifyResp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      },
+    );
+
+    if (!verifyResp.ok) {
+      throw new AppError(401, 'FIREBASE_TOKEN_INVALID', 'Unable to verify Google Sign-In token.');
+    }
+
+    const verifyData = (await verifyResp.json()) as {
+      users?: Array<{
+        localId: string;
+        email?: string;
+        emailVerified?: boolean;
+        displayName?: string;
+      }>;
+    };
+
+    const fbUser = verifyData.users?.[0];
+    if (!fbUser || !fbUser.email || !fbUser.emailVerified) {
+      throw new AppError(401, 'EMAIL_NOT_VERIFIED', 'A verified Google email address is required.');
+    }
+
+    const email = fbUser.email.toLowerCase();
+    const db = await getDb();
+    let existingRows = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    const now = new Date();
+
+    if (existingRows.length === 0) {
+      if (portal === 'admin') {
+        throw new AppError(403, 'ADMIN_REQUIRED', 'No administrator account exists for this Google email.');
+      }
+
+      const policyRows = await db
+        .select()
+        .from(systemSettings)
+        .where(eq(systemSettings.key, 'registration_policy'))
+        .limit(1);
+      const policy = (policyRows[0]?.value || {}) as {
+        allowPublicRegistration?: boolean;
+        requireAdminApproval?: boolean;
+      };
+
+      if (policy.allowPublicRegistration === false) {
+        throw new AppError(403, 'REGISTRATION_CLOSED', 'Public registrations are currently paused.');
+      }
+
+      const autoApprove = policy.requireAdminApproval === false;
+      const { userRoleId } = await ensureRolesAndSettings();
+      const baseUsername =
+        email
+          .split('@')[0]
+          .replace(/[^a-z0-9_]/g, '')
+          .slice(0, 22) || 'user';
+      const candidateUsername = `${baseUsername}_${crypto.randomBytes(2).toString('hex')}`;
+      const nameParts = (fbUser.displayName || baseUsername).trim().split(/\s+/);
+      const firstName = nameParts[0]?.slice(0, 80) || 'Fortora';
+      const lastName = nameParts.slice(1).join(' ').slice(0, 80) || 'Member';
+      const randomPassHash = await hashPassword(crypto.randomBytes(24).toString('hex'));
+
+      const inserted = await db
+        .insert(users)
+        .values({
+          userCode: generateUserCode(),
+          firstName,
+          lastName,
+          username: candidateUsername,
+          email,
+          passwordHash: randomPassHash,
+          registrationStatus: autoApprove ? 'Approved' : 'Pending',
+          accountStatus: autoApprove ? 'Active' : 'Inactive',
+          kycStatus: 'Not Submitted',
+          referralCode: generateReferralCode(candidateUsername),
+          lastLoginAt: autoApprove ? now : null,
+        })
+        .returning();
+
+      const created = inserted[0];
+      await db.insert(userRoles).values({ userId: created.id, roleId: userRoleId });
+      await db.insert(registrationRequests).values({
+        userId: created.id,
+        status: autoApprove ? 'Approved' : 'Pending',
+        reviewedAt: autoApprove ? now : null,
+        notes: autoApprove ? 'Automatic registration via Google Sign-In.' : null,
+        submittedIp: getClientIp(req),
+      });
+
+      await recordAuditLog({
+        actorUserId: created.id,
+        targetUserId: created.id,
+        action: autoApprove ? 'REGISTRATION_AUTO_APPROVED' : 'REGISTRATION_SUBMITTED',
+        entityType: 'registration_request',
+        entityId: created.id,
+        metadata: { provider: 'firebase_google', autoApproved: autoApprove },
+        ipAddress: getClientIp(req),
+      });
+
+      existingRows = [created];
+    }
+
+    const user = existingRows[0];
+    const roleRows = await db
+      .select({ name: roles.name })
+      .from(userRoles)
+      .innerJoin(roles, eq(userRoles.roleId, roles.id))
+      .where(eq(userRoles.userId, user.id));
+    const userRoleNames = roleRows.map((r) => r.name);
+
+    if (portal === 'admin' && !userRoleNames.includes('admin')) {
+      throw new AppError(403, 'ADMIN_REQUIRED', 'Administrator privileges are required.');
+    }
+
+    if (user.registrationStatus === 'Pending') {
+      const { rawToken, csrfToken, expiresAt } = await createUserSession(req, user.id);
+      setSessionCookie(req, res, rawToken, expiresAt);
+      throw new AppError(403, 'ACCOUNT_PENDING', 'Your registration is awaiting administrator approval.', {
+        registrationStatus: user.registrationStatus,
+        accountStatus: user.accountStatus,
+        userCode: user.userCode,
+        firstName: user.firstName,
+        csrfToken,
+      });
+    }
+
+    if (user.registrationStatus === 'Rejected') {
+      throw new AppError(403, 'ACCOUNT_REJECTED', 'Your registration request was declined.', {
+        registrationStatus: user.registrationStatus,
+        userCode: user.userCode,
+        firstName: user.firstName,
+      });
+    }
+
+    if (user.accountStatus === 'Deactivated') {
+      throw new AppError(403, 'ACCOUNT_DEACTIVATED', 'This account has been deactivated.');
+    }
+    if (user.accountStatus === 'Suspended') {
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is currently suspended.');
+    }
+    if (user.accountStatus !== 'Active') {
+      throw new AppError(403, 'ACCOUNT_INACTIVE', 'This account is not active.');
+    }
+
+    await db.update(users).set({ lastLoginAt: now, updatedAt: now }).where(eq(users.id, user.id));
+    const { rawToken, csrfToken, expiresAt } = await createUserSession(req, user.id);
+    setSessionCookie(req, res, rawToken, expiresAt);
+
+    res.json({
+      csrfToken,
+      user: {
+        id: user.id,
+        userCode: user.userCode,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        username: user.username,
+        email: user.email,
+        registrationStatus: user.registrationStatus,
+        accountStatus: user.accountStatus,
+        kycStatus: user.kycStatus,
+        country: user.country || '',
+        phone: user.phone || '',
+        timezone: user.timezone || 'UTC',
+        referralCode: user.referralCode,
+        roles: userRoleNames,
+        lastLoginAt: now,
+        createdAt: user.createdAt,
+      },
     });
   } catch (err) {
     next(err);

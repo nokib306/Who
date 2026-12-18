@@ -1,4 +1,5 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthProvider } from './hooks/useAuth';
 import { DemoTradingProvider } from './hooks/useDemoTrading';
 import { PublicAuthRedirect, RequireAdminUser, RequireApprovedUser } from './routes/RouteGuards';
@@ -34,8 +35,9 @@ import { AdminSettingsPage } from './pages/admin/AdminSettingsPage';
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <AuthProvider>
+    <ErrorBoundary>
+      <BrowserRouter>
+        <AuthProvider>
         <DemoTradingProvider>
           <Routes>
             {/* Default Root */}
@@ -216,6 +218,7 @@ export default function App() {
           </Routes>
         </DemoTradingProvider>
       </AuthProvider>
-    </BrowserRouter>
+      </BrowserRouter>
+    </ErrorBoundary>
   );
 }
